@@ -6,7 +6,8 @@
 //!   layer  : u32 length (includes itself; the next layer starts 4-byte aligned) + body
 //!   main / shadow body : u16 x1, y1, x2, y2, u8 flags, u8, u16 cmd count, cmds (skip u8, draw u8), blocks
 //!   other bodies       : u8 flags, u8, u16 cmd count, cmds, blocks (same grid as the main layer)
-//! The main layer is BC1, every other layer is BC4. Flag 0x80: skipped blocks keep the previous frame.
+//! The main layer is BC1, every other layer is BC4. Flag 0x80: skipped blocks keep the previous
+//! frame's pixels at the same canvas position (its bounds may differ).
 use anyhow::{bail, Context, Result};
 
 use super::bc::{bc1_block, bc4_block};
@@ -99,10 +100,24 @@ fn decode_body<T: Copy + Default, const N: usize>(
     let bw = ((x2 - x1).max(0) as usize).div_ceil(4);
     let bh = ((y2 - y1).max(0) as usize).div_ceil(4);
     let (gw, gh) = (bw * 4, bh * 4);
-    let mut px = match prev {
-        Some(p) if flags & 0x80 != 0 && p.w == gw && p.h == gh => p.px.clone(),
-        _ => vec![T::default(); gw * gh],
-    };
+    let mut px = vec![T::default(); gw * gh];
+    if let Some(p) = prev.as_ref().filter(|_| flags & 0x80 != 0) {
+        // skipped blocks keep what the previous frame had at the same canvas position;
+        // its bounds may differ (a few pixels wider, or shifted), so copy the overlap
+        let (dx, dy) = (x1 - p.x, y1 - p.y);
+        for y in 0..gh {
+            let sy = y as i32 + dy;
+            if sy < 0 || sy >= p.h as i32 {
+                continue;
+            }
+            let (s0, s1) = (dx.max(0), (dx + gw as i32).min(p.w as i32));
+            if s0 < s1 {
+                let src = sy as usize * p.w;
+                let dst = y * gw + (s0 - dx) as usize;
+                px[dst..dst + (s1 - s0) as usize].copy_from_slice(&p.px[src + s0 as usize..src + s1 as usize]);
+            }
+        }
+    }
     walk_blocks(c, bw * bh, |bi, blk| {
         let (bx, by) = (bi % bw, bi / bw);
         for (k, p) in dec(blk).iter().enumerate() {
