@@ -4,7 +4,7 @@
 //! theme turns that field plus some noise into terrain layers and object placement, all baked
 //! into one RGBA image on a background thread. Only that image and a handful of animated
 //! sprites are drawn per frame, which keeps the wallpaper cheap to run.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 
 use anyhow::Result;
@@ -827,32 +827,23 @@ pub fn build(kit: &ThemeKit, w: usize, h: usize, icons: &[Rect], seed: u64) -> S
     if let Some(wall_set) = theme.wall_set() {
         let walls = sp(wall_set);
         if walls.len() >= 5 {
-            // Each line becomes runs of pieces; a run is cut where a piece can't stand (on an icon,
-            // a building, or a Hideout gate), and runs too short to read as a wall are dropped.
-            let can_stand = |p: &(f32, f32, usize)| !overlaps_icons(&walls[p.2], p.0, p.1, icons, 2.0 * ds) && !hit(&reserved, p.0, p.1, 0.0);
-            let runs = |line: Vec<(f32, f32, usize)>, ok: &dyn Fn(&(f32, f32, usize)) -> bool, min: usize| -> Vec<(f32, f32, usize)> {
-                let mut out = Vec::new();
-                let mut run: Vec<(f32, f32, usize)> = Vec::new();
-                for p in line.into_iter().chain(std::iter::once((f32::NAN, f32::NAN, usize::MAX))) {
-                    if p.2 != usize::MAX && ok(&p) {
-                        run.push(p);
-                        continue;
-                    }
-                    if run.len() >= min {
-                        out.extend(run.drain(..));
-                    }
-                    run.clear();
-                }
-                out
-            };
-            let mut pieces: Vec<(f32, f32, usize)> = contour_lines(&field, ctx.wall_r, w, h).iter().flat_map(|l| runs(lay_wall(l, ds), &can_stand, 3)).collect();
+            // All lines go into one grid of wall tiles, and every tile then takes its piece from
+            // the walls around it, as in the game: crossings, T-junctions, corners and ends become
+            // towers wherever lines meet. A line is cut where a piece can't stand (on an icon, a
+            // building, or a Hideout gate), and bits too short to read as a wall are dropped.
+            let can_stand = |x: f32, y: f32, frame: usize| !overlaps_icons(&walls[frame], x, y, icons, 2.0 * ds) && !hit(&reserved, x, y, 0.0);
+            let mut grid = WallGrid::default();
+            for line in contour_lines(&field, ctx.wall_r, w, h) {
+                grid.add_line(&line, ds, &can_stand);
+            }
             if theme == Theme::Hideout {
-                // Two diagonal palisades through the middle split the map into its four quadrants;
-                // they open into gates where they meet the icons.
-                let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
-                let clear = |p: &(f32, f32, usize)| {
-                    let d = d_at(p.0, p.1);
-                    d > 70.0 * ds && (d - ctx.wall_r).abs() > 45.0 * ds && ((p.0 - cx).powi(2) + ((p.1 - cy) * 2.0).powi(2)).sqrt() > 40.0 * ds && can_stand(p)
+                // Two diagonal palisades through the middle split the map into its four quadrants,
+                // crossing at a tower on the centre tile; they open into gates where they meet
+                // the icons.
+                let (cx, cy) = tile_centre(wall_tile(w as f32 * 0.5, h as f32 * 0.5, ds), ds);
+                let clear = |x: f32, y: f32, f: usize| {
+                    let d = d_at(x, y);
+                    d > 70.0 * ds && (d - ctx.wall_r).abs() > 45.0 * ds && can_stand(x, y, f)
                 };
                 for (dx, dy) in [(1.0f32, 0.5f32), (1.0, -0.5)] {
                     let len = (dx * dx + dy * dy).sqrt();
@@ -861,14 +852,10 @@ pub fn build(kit: &ThemeKit, w: usize, h: usize, icons: &[Rect], seed: u64) -> S
                         .map(|k| (cx + dx / len * 4.0 * k as f32, cy + dy / len * 4.0 * k as f32))
                         .filter(|p| p.0 > -60.0 && p.1 > -60.0 && p.0 < w as f32 + 60.0 && p.1 < h as f32 + 60.0)
                         .collect();
-                    pieces.extend(runs(lay_wall(&line, ds), &clear, 3));
-                }
-                if d_at(cx, cy) > 70.0 * ds {
-                    pieces.push((cx, cy, WALL_TOWER));
+                    grid.add_line(&line, ds, &clear);
                 }
             }
-            let mut seen = std::collections::HashSet::new();
-            pieces.retain(|p| seen.insert((p.0.round() as i32, p.1.round() as i32)));
+            let pieces = grid.pieces(ds, &can_stand);
             // clear trees that would stand on the wall line
             objs.retain(|o| !near(&pieces, o.x as f32, o.y as f32));
             for (x, y, frame) in pieces {
@@ -1289,22 +1276,151 @@ fn resample(line: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
     out
 }
 
-/// Lay wall pieces along a polyline the way the game does: one piece per tile of the isometric
-/// grid, on a chain of neighbouring tiles, each piece chosen by the step to the next tile so that
-/// neighbouring pieces always join. Towers hide some of the joints where the direction changes.
-/// Returns (x, y, frame) hotspots.
-fn lay_wall(line: &[(f32, f32)], ds: f32) -> Vec<(f32, f32, usize)> {
+/// The isometric tile under a screen point: `u` runs down-right on screen, `v` down-left.
+fn wall_tile(x: f32, y: f32, ds: f32) -> (i32, i32) {
+    let (tw, th) = (96.0 * ds, 48.0 * ds);
+    ((x / tw + y / th).round() as i32, (y / th - x / tw).round() as i32)
+}
+
+/// Screen position of a tile's centre (the wall sprites' hotspot).
+fn tile_centre((u, v): (i32, i32), ds: f32) -> (f32, f32) {
+    let (tw, th) = (96.0 * ds, 48.0 * ds);
+    ((u - v) as f32 * tw * 0.5, (u + v) as f32 * th * 0.5)
+}
+
+/// Walls on the isometric tile grid, drawn the way the game draws them: every line adds its tiles
+/// to one set, and each tile then takes its piece from the walls around it (see `frame`).
+#[derive(Default)]
+struct WallGrid {
+    tiles: HashSet<(i32, i32)>,
+}
+
+impl WallGrid {
+    /// Add the tiles along `line` where `ok(x, y, frame)` holds. Bits of fewer than 3 tiles left
+    /// between cuts are dropped.
+    fn add_line(&mut self, line: &[(f32, f32)], ds: f32, ok: &dyn Fn(f32, f32, usize) -> bool) {
+        let path = tile_path(line, ds);
+        let mut run: Vec<(i32, i32)> = Vec::new();
+        for i in 0..=path.len() {
+            let keep = i < path.len() && {
+                // the piece this tile shows inside the line, before other walls are known
+                let a = path[i.saturating_sub(1)];
+                let b = path[(i + 1).min(path.len() - 1)];
+                let frame = straight_frame((b.0 - a.0).signum(), (b.1 - a.1).signum()).unwrap_or(WALL_TOWER);
+                let (x, y) = tile_centre(path[i], ds);
+                ok(x, y, frame)
+            };
+            if keep {
+                run.push(path[i]);
+            } else {
+                if run.len() >= 3 {
+                    self.tiles.extend(run.iter().copied());
+                }
+                run.clear();
+            }
+        }
+    }
+
+    /// The piece a tile shows. Tiles touch their neighbours along an edge (walls that look diagonal
+    /// on screen) or at a corner (walls that look horizontal or vertical). A tile whose neighbours
+    /// of one kind are exactly a pair on opposite sides is a straight piece, whatever touches it
+    /// the other way: so two walls crossing at a tile corner pass through each other and tightly
+    /// stacked parallel walls stay straight. Ends, corners, T-junctions and crossings on a shared
+    /// tile are towers.
+    fn frame(&self, (u, v): (i32, i32)) -> usize {
+        let has = |du: i32, dv: i32| self.tiles.contains(&(u + du, v + dv));
+        let pair = |dirs: [(i32, i32); 4]| -> Option<(i32, i32)> {
+            let on: Vec<(i32, i32)> = dirs.into_iter().filter(|&(du, dv)| has(du, dv)).collect();
+            (on.len() == 2 && on[0].0 == -on[1].0 && on[0].1 == -on[1].1).then(|| on[0])
+        };
+        let edge = pair([(1, 0), (-1, 0), (0, 1), (0, -1)]);
+        let corner = pair([(1, 1), (-1, -1), (1, -1), (-1, 1)]);
+        match (edge, corner) {
+            (Some((du, dv)), None) | (None, Some((du, dv))) => straight_frame(du, dv).unwrap_or(WALL_TOWER),
+            _ => WALL_TOWER,
+        }
+    }
+
+    /// (x, y, frame) hotspots. Pieces that can't stand where they are, now that towers are known,
+    /// are taken out (which turns their neighbours into ends), along with walls of fewer than
+    /// 3 tiles.
+    fn pieces(mut self, ds: f32, ok: &dyn Fn(f32, f32, usize) -> bool) -> Vec<(f32, f32, usize)> {
+        for _ in 0..3 {
+            let bad: Vec<(i32, i32)> = self
+                .tiles
+                .iter()
+                .copied()
+                .filter(|&t| {
+                    let (x, y) = tile_centre(t, ds);
+                    !ok(x, y, self.frame(t))
+                })
+                .collect();
+            if bad.is_empty() {
+                break;
+            }
+            for t in bad {
+                self.tiles.remove(&t);
+            }
+        }
+        // drop little 8-connected bits
+        let mut seen = HashSet::new();
+        let mut small = Vec::new();
+        for &start in &self.tiles {
+            if !seen.insert(start) {
+                continue;
+            }
+            let mut part = vec![start];
+            let mut k = 0;
+            while k < part.len() {
+                let (u, v) = part[k];
+                k += 1;
+                for du in -1..=1 {
+                    for dv in -1..=1 {
+                        let n = (u + du, v + dv);
+                        if self.tiles.contains(&n) && seen.insert(n) {
+                            part.push(n);
+                        }
+                    }
+                }
+            }
+            if part.len() < 3 {
+                small.extend(part);
+            }
+        }
+        for t in small {
+            self.tiles.remove(&t);
+        }
+        self.tiles
+            .iter()
+            .map(|&t| {
+                let (x, y) = tile_centre(t, ds);
+                (x, y, self.frame(t))
+            })
+            .collect()
+    }
+}
+
+/// The straight piece for a wall running in grid direction (du, dv).
+fn straight_frame(du: i32, dv: i32) -> Option<usize> {
+    match (du, dv) {
+        (0, 0) => None,
+        (_, 0) => Some(WALL_DIAG_DOWN), // along u: down-right on screen
+        (0, _) => Some(WALL_DIAG_UP),   // along v: down-left on screen
+        (du, dv) if du == dv => Some(WALL_V),
+        _ => Some(WALL_H),
+    }
+}
+
+/// A polyline as a chain of 8-connected tiles following it, one wall piece per tile.
+fn tile_path(line: &[(f32, f32)], ds: f32) -> Vec<(i32, i32)> {
     if line.len() < 2 {
         return Vec::new();
     }
-    let (tw, th) = (96.0 * ds, 48.0 * ds);
-    let tile = |x: f32, y: f32| ((x / tw + y / th).round() as i32, (y / th - x / tw).round() as i32);
-    let centre = |(u, v): (i32, i32)| ((u - v) as f32 * tw * 0.5, (u + v) as f32 * th * 0.5);
+    let tw = 96.0 * ds;
     let adjacent = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
-    // chain of 8-connected tiles following the line
     let mut path: Vec<(i32, i32)> = Vec::new();
     for (x, y) in resample(line, tw / 8.0) {
-        let t = tile(x, y);
+        let t = wall_tile(x, y, ds);
         loop {
             let Some(&last) = path.last() else {
                 path.push(t);
@@ -1326,31 +1442,7 @@ fn lay_wall(line: &[(f32, f32)], ds: f32) -> Vec<(f32, f32, usize)> {
             }
         }
     }
-    if path.len() < 2 {
-        return Vec::new();
-    }
-    let class_of = |a: (i32, i32), b: (i32, i32)| match (b.0 - a.0, b.1 - a.1) {
-        (_, 0) => WALL_DIAG_DOWN, // along u: down-right on screen
-        (0, _) => WALL_DIAG_UP,   // along v: down-left on screen
-        (du, dv) if du == dv => WALL_V,
-        _ => WALL_H,
-    };
-    let n = path.len();
-    let mut out = Vec::with_capacity(n);
-    let mut last_tower = -100i32;
-    for i in 0..n {
-        let c_out = class_of(path[i.min(n - 2)], path[i.min(n - 2) + 1]);
-        let c_in = if i > 0 { class_of(path[i - 1], path[i]) } else { c_out };
-        let (x, y) = centre(path[i]);
-        let frame = if c_in != c_out && i as i32 - last_tower >= 4 {
-            last_tower = i as i32;
-            WALL_TOWER
-        } else {
-            c_out
-        };
-        out.push((x, y, frame));
-    }
-    out
+    path
 }
 
 /// Periodic isometric water tiles: an opaque base and a translucent, mirrored shimmer layer.
