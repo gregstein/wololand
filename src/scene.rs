@@ -213,6 +213,10 @@ pub struct Rect {
 
 /// Coarse classification grid used by the animated units.
 pub const CELL: f32 = 8.0;
+/// Fill behind the water and ground.
+pub const BG: u32 = 0x202818;
+/// Starting scroll offsets of the two water layers (logical px): x, y of each.
+pub const WATER_PHASE: [f32; 4] = [0.0, 0.0, 37.0, 11.0];
 pub const OPEN: u8 = 1;
 pub const WATER: u8 = 2;
 /// Land units only roam within this distance (unscaled px) of the icon area.
@@ -294,6 +298,33 @@ impl Scene {
         let cx = ((x.max(0.0) / CELL) as usize).min(self.gw - 1);
         let cy = ((y.max(0.0) / CELL) as usize).min(self.gh - 1);
         self.dist[cy * self.gw + cx]
+    }
+    /// Water at its starting offsets and the ground, as one opaque picture without units.
+    pub fn flatten(&self, scale: f32) -> image::RgbaImage {
+        let (w, h) = (self.w, self.h);
+        let bg = image::Rgba([(BG >> 16) as u8, (BG >> 8) as u8, BG as u8, 255]);
+        let mut img = image::RgbaImage::from_pixel(w as u32, h as u32, bg);
+        let over = |d: &mut image::Rgba<u8>, s: [u8; 4]| {
+            let a = s[3] as u32;
+            for (d, s) in d.0.iter_mut().zip(s).take(3) {
+                *d = ((s as u32 * a + *d as u32 * (255 - a) + 127) / 255) as u8;
+            }
+        };
+        if let Some((tw, th, a, b)) = &self.water {
+            let (tw, th) = (*tw, *th);
+            let off = |p: f32, n: usize| ((p * scale).round() as i64).rem_euclid(n as i64) as usize;
+            let ph = WATER_PHASE;
+            for (tile, ox, oy) in [(a, off(ph[0], tw), off(ph[1], th)), (b, off(ph[2], tw), off(ph[3], th))] {
+                for (x, y, d) in img.enumerate_pixels_mut() {
+                    let (x, y) = (x as usize, y as usize);
+                    over(d, tile[(y + th - oy) % th * tw + (x + tw - ox) % tw]);
+                }
+            }
+        }
+        for (d, s) in img.pixels_mut().zip(&self.ground) {
+            over(d, *s);
+        }
+        img
     }
 }
 

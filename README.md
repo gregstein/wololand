@@ -79,7 +79,7 @@ More maps:
 3. Run it. The settings window opens: pick a map theme and you're done.
 
 Wololand lives in the notification area. Right-click the monk for themes, shuffle, pause and exit.
-**Exit** restores your normal wallpaper. Tick *Start with Windows* to launch it quietly at sign-in.
+**Exit** restores your normal wallpaper, or switches to a static image of the map depending on your settings. Tick *Start with Windows* to launch it quietly at sign-in.
 
 The game is found automatically, whether you have the **Steam** or the **Microsoft Store / Xbox app** version:
 
@@ -111,7 +111,7 @@ Paused or covered, it uses close to nothing.
 | `wololand.exe` | Start (or bring up the settings of the running instance) |
 | `wololand.exe --autostart` | Start silently in the tray |
 | `wololand.exe --theme arabia\|arena\|blackforest\|islands\|nomad\|hideout\|goldrush\|forestnothing\|fortress\|iconwars` | Switch the theme of the running instance |
-| `wololand.exe --exit` | Quit and restore the normal wallpaper |
+| `wololand.exe --exit` | Quit and restore/preserve wallpaper depending on your settings |
 | `wololand.exe render <theme> <out.png> [w h icons]` | Render a scene offline around sample icons |
 | `wololand.exe simulate <theme> [seconds]` | Run a theme's units headless and print what they do (set `WOLOLAND_SNAPSHOT=out.png` for a picture) |
 | `wololand.exe pcsheet <sprite> <out.png> [step]` | A sprite in neutral, blue and red player colours |

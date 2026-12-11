@@ -12,6 +12,7 @@ use crate::desktop::{self, Attachment, IconReader};
 use crate::iconfx::IconFx;
 use crate::scene::{self, Rect, Scene, Theme, ThemeKit};
 use crate::settings::{self, Settings};
+use crate::syswall;
 use crate::tray::{self, Cmd, Tray};
 
 pub struct AppState {
@@ -20,6 +21,7 @@ pub struct AppState {
     pub wallpaper: Option<Entity<Wallpaper>>,
     pub settings_win: Option<WindowHandle<SettingsView>>,
     pub tray: Option<Tray>,
+    pub exiting: bool,
 }
 
 impl Global for AppState {}
@@ -44,6 +46,8 @@ struct Built {
     scene: Scene,
     ground: Arc<RenderImage>,
     water: Option<Water>,
+    /// For the Windows wallpaper, when that option is on.
+    snap: Option<image::RgbaImage>,
     took: Duration,
 }
 
@@ -62,6 +66,10 @@ pub struct Wallpaper {
     scene: Option<Scene>,
     ground: Option<Arc<RenderImage>>,
     fade: Option<(Arc<RenderImage>, Instant)>,
+    /// Fade in over the Windows wallpaper, from when the first map is shown.
+    intro: Option<Instant>,
+    /// Fade out on Exit, over the user's own Windows wallpaper.
+    outro: Option<Instant>,
     water: Option<Water>,
     world: Option<World>,
     building: bool,
@@ -83,6 +91,15 @@ pub struct Wallpaper {
 }
 
 const FADE: f32 = 0.45;
+const INTRO: f32 = 1.2;
+const OUTRO: f32 = 0.8;
+/// Time for Windows to swap the wallpaper under the map before it fades out.
+const OUTRO_WAIT: Duration = Duration::from_millis(500);
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 impl Wallpaper {
     fn new(cx: &mut Context<Self>) -> Self {
@@ -106,6 +123,8 @@ impl Wallpaper {
             scene: None,
             ground: None,
             fade: None,
+            intro: None,
+            outro: None,
             water: None,
             world: None,
             building: false,
@@ -113,7 +132,7 @@ impl Wallpaper {
             hidden: false,
             last_poll: Instant::now() - Duration::from_secs(5),
             last_step: Instant::now(),
-            water_phase: [0.0, 0.0, 37.0, 11.0],
+            water_phase: scene::WATER_PHASE,
             build_due: None,
             last_health: Instant::now(),
             to_drop: Vec::new(),
@@ -216,11 +235,14 @@ impl Wallpaper {
         let (w, h) = self.phys;
         let icons = self.icons.clone();
         let seed = self.settings(cx).seed;
+        let want_snap = self.settings(cx).set_static_wallpaper;
+        let scale = self.scale;
         cx.spawn(async move |this, cx| {
             let built = cx
                 .background_spawn(async move {
                     let t0 = Instant::now();
                     let mut scene = scene::build(&kit, w, h, &icons, seed);
+                    let snap = want_snap.then(|| scene.flatten(scale));
                     let ground = bgra_image(w, h, &std::mem::take(&mut scene.ground));
                     let water = scene.water.take().map(|(tw, th, a, b)| Water {
                         w: tw as f32,
@@ -228,7 +250,7 @@ impl Wallpaper {
                         a: bgra_image(tw, th, &a),
                         b: bgra_image(tw, th, &b),
                     });
-                    Built { scene, ground, water, took: t0.elapsed() }
+                    Built { scene, ground, water, snap, took: t0.elapsed() }
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -266,6 +288,9 @@ impl Wallpaper {
         )
         .into();
         crate::log(&self.status);
+        if let Some(snap) = b.snap {
+            syswall::sync(snap);
+        }
         self.scene = Some(b.scene);
         cx.notify();
         cx.refresh_windows();
@@ -308,6 +333,9 @@ impl Wallpaper {
         let dt = now.duration_since(self.last_step).as_secs_f32().min(0.25);
         self.last_step = now;
         let mut redraw = false;
+        let fading = self.intro.is_some_and(|t| t.elapsed().as_secs_f32() <= INTRO)
+            || self.outro.is_some_and(|t| t.elapsed().as_secs_f32() <= OUTRO + 0.1);
+        redraw |= fading;
         if let Some((_, t)) = &self.fade {
             if t.elapsed().as_secs_f32() > FADE {
                 let (old, _) = self.fade.take().unwrap();
@@ -343,8 +371,8 @@ impl Wallpaper {
         }
         if active && moving {
             Duration::from_secs_f32(1.0 / fps as f32)
-        } else if self.fade.is_some() {
-            Duration::from_millis(33)
+        } else if self.fade.is_some() || fading {
+            Duration::from_millis(16)
         } else {
             Duration::from_millis(400)
         }
@@ -411,11 +439,18 @@ impl Render for Wallpaper {
             })
             .unwrap_or_default();
         let fade = self.fade.as_ref().map(|(img, t0)| (img.clone(), (t0.elapsed().as_secs_f32() / FADE).min(1.0)));
+        // the window is see-through until the first map is ready, showing the Windows wallpaper
+        if self.ground.is_none() {
+            return div().size_full();
+        }
+        let opacity = smooth(self.intro.get_or_insert_with(Instant::now).elapsed().as_secs_f32() / INTRO)
+            * (1.0 - self.outro.map_or(0.0, |t| smooth(t.elapsed().as_secs_f32() / OUTRO)));
 
         div()
             .size_full()
             .relative()
-            .bg(rgb(0x202818))
+            .opacity(opacity)
+            .bg(rgb(scene::BG))
             .when_some(water, |d, (tw, th, a, b)| {
                 d.child(
                     canvas(
@@ -472,6 +507,9 @@ fn img_el(img: Arc<RenderImage>) -> Img {
 // ------------------------------------------------------------------------------ commands
 
 pub fn apply_cmd(cmd: Cmd, cx: &mut App) {
+    if cx.global::<AppState>().exiting {
+        return;
+    }
     let update = |cx: &mut App, f: &dyn Fn(&mut Settings)| {
         let st = cx.global_mut::<AppState>();
         f(&mut st.settings);
@@ -487,6 +525,14 @@ pub fn apply_cmd(cmd: Cmd, cx: &mut App) {
         Cmd::SetTheme(t) => update(cx, &|s| s.theme = t),
         Cmd::ToggleAnimate => update(cx, &|s| s.animate = !s.animate),
         Cmd::TogglePause => update(cx, &|s| s.paused = !s.paused),
+        Cmd::ToggleStaticWallpaper => {
+            update(cx, &|s| s.set_static_wallpaper = !s.set_static_wallpaper);
+            let on = cx.global::<AppState>().settings.set_static_wallpaper;
+            syswall::set_enabled(on);
+            if !on {
+                std::thread::spawn(syswall::restore);
+            }
+        }
         Cmd::Shuffle => update(cx, &|s| s.seed = s.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) >> 1),
         Cmd::Reattach => {
             if let Some(t) = cx.global::<AppState>().tray.as_ref() {
@@ -506,16 +552,60 @@ pub fn apply_cmd(cmd: Cmd, cx: &mut App) {
                 }
             }
         }
+        Cmd::Exit if cx.global::<AppState>().settings.set_static_wallpaper => {
+            // as on shutdown: the latest map stays the Windows wallpaper for the next start
+            let wp = begin_exit(cx);
+            cx.spawn(async move |cx| {
+                cx.background_executor().spawn(async { syswall::wait_idle(Duration::from_secs(3)) }).await;
+                syswall::set_enabled(false);
+                let _ = cx.update(|cx| {
+                    if let Some(w) = &wp {
+                        w.update(cx, |w, _| w.detach());
+                    }
+                    cx.quit();
+                });
+            })
+            .detach();
+        }
         Cmd::Exit => {
-            if let Some(wp) = cx.global::<AppState>().wallpaper.clone() {
-                wp.update(cx, |w, _| w.detach());
-            }
-            if let Some(t) = cx.global::<AppState>().tray.as_ref() {
-                t.remove();
-            }
-            cx.quit();
+            // restore the user's wallpaper under the map, then fade the map out over it
+            let wp = begin_exit(cx);
+            syswall::set_enabled(false);
+            cx.spawn(async move |cx| {
+                let changed = cx.background_executor().spawn(async { syswall::restore() }).await;
+                let shown = cx.update(|cx| wp.as_ref().is_some_and(|w| w.read(cx).ground.is_some())).unwrap_or(false);
+                if let Some(w) = wp.as_ref().filter(|_| shown) {
+                    if changed {
+                        cx.background_executor().timer(OUTRO_WAIT).await;
+                    }
+                    let _ = cx.update(|cx| w.update(cx, |w, _| w.outro = Some(Instant::now())));
+                    // drive the frames here: the wallpaper's ticker may be idling at 400 ms
+                    let t0 = Instant::now();
+                    while t0.elapsed().as_secs_f32() < OUTRO + 0.1 {
+                        cx.background_executor().timer(Duration::from_millis(16)).await;
+                        let _ = cx.update(|cx| w.update(cx, |_, cx| cx.notify()));
+                    }
+                }
+                let _ = cx.update(|cx| {
+                    if let Some(w) = &wp {
+                        w.update(cx, |w, _| w.detach());
+                    }
+                    cx.quit();
+                });
+            })
+            .detach();
         }
     }
+}
+
+/// Ignores further commands and removes the tray icon; returns the wallpaper to finish with.
+fn begin_exit(cx: &mut App) -> Option<Entity<Wallpaper>> {
+    let st = cx.global_mut::<AppState>();
+    st.exiting = true;
+    if let Some(t) = st.tray.as_ref() {
+        t.remove();
+    }
+    st.wallpaper.clone()
 }
 
 struct Keeper;
@@ -561,7 +651,8 @@ pub fn run(settings: Settings, open_ui: bool) {
         let tray = Tray::create(tx);
         tray::sync(settings.theme, settings.animate, settings.paused);
         let has_game = game.is_some();
-        cx.set_global(AppState { settings, game, wallpaper: None, settings_win: None, tray });
+        syswall::set_enabled(settings.set_static_wallpaper);
+        cx.set_global(AppState { settings, game, wallpaper: None, settings_win: None, tray, exiting: false });
 
         // GPUI quits when its last window closes. Explorer destroys our wallpaper window when it
         // restarts (it is a child of Progman), so a hidden keeper window keeps the process alive.
@@ -1024,7 +1115,11 @@ impl Render for SettingsView {
                                 this.autostart = !this.autostart;
                                 settings::set_autostart(this.autostart);
                                 cx.notify();
-                            }))),
+                            })))
+                            .child(
+                                checkbox(&ui, "static-wallpaper", "Set static Windows wallpaper", s.set_static_wallpaper)
+                                    .on_click(cx.listener(|_, _, _, cx| apply_cmd(Cmd::ToggleStaticWallpaper, cx))),
+                            ),
                     )
                     .child(div().w(px(1.0)).bg(rgb(RULE_IN)))
                     .child(
@@ -1151,7 +1246,7 @@ impl Render for SettingsView {
                         div()
                             .flex()
                             .justify_between()
-                            .child(red_button(&ui, "exit", "Exit and Restore Wallpaper", 270.0, 38.0, false).on_click(cx.listener(|_, _, _, cx| apply_cmd(Cmd::Exit, cx))))
+                            .child(red_button(&ui, "exit", "Exit", 180.0, 38.0, false).on_click(cx.listener(|_, _, _, cx| apply_cmd(Cmd::Exit, cx))))
                             .child(red_button(&ui, "close", "Close", 180.0, 38.0, false).on_click(cx.listener(|_, _, window, _| window.remove_window()))),
                     )
                     .child(
