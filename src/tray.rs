@@ -19,6 +19,7 @@ pub enum Cmd {
     ToggleAnimate,
     TogglePause,
     Shuffle,
+    ToggleStaticWallpaper,
     Reattach,
     Exit,
 }
