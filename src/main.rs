@@ -12,6 +12,7 @@ mod noise;
 mod overlay;
 mod scene;
 mod settings;
+mod syswall;
 mod tray;
 
 use anyhow::Result;
@@ -93,20 +94,7 @@ fn render_cli(a: &[String]) -> Result<()> {
     let sc = scene::build(&kit, w, h, &icons, 7);
     let t2 = std::time::Instant::now();
     println!("load {:?}  build {:?}", t1 - t0, t2 - t1);
-    let mut img = image::RgbaImage::new(w as u32, h as u32);
-    for y in 0..h {
-        for x in 0..w {
-            let g = sc.ground[y * w + x];
-            let under = sc.water.as_ref().map_or([30, 40, 25, 255], |(ww, wh, a, _)| a[(y % wh) * ww + x % ww]);
-            let al = g[3] as f32 / 255.0;
-            let mut p = [0u8; 4];
-            for k in 0..3 {
-                p[k] = (g[k] as f32 * al + under[k] as f32 * (1.0 - al)) as u8;
-            }
-            p[3] = 255;
-            img.put_pixel(x as u32, y as u32, image::Rgba(p));
-        }
-    }
+    let mut img = sc.flatten(dev_scale());
     // working villagers at their posts (first frame of the work animation, facing the job)
     let workers = [
         (scene::PostKind::Miner, "u_vil_male_miner_gold_taskA"),
@@ -175,20 +163,7 @@ fn simulate(theme: &str, secs: f32) -> Result<()> {
     println!("{} steps in {:?}", (secs / dt) as usize, t0.elapsed());
     // optional snapshot of the scene with every visible unit: WOLOLAND_SNAPSHOT=out.png
     if let Ok(out) = std::env::var("WOLOLAND_SNAPSHOT") {
-        let mut img = image::RgbaImage::new(w as u32, h as u32);
-        for y in 0..h {
-            for x in 0..w {
-                let g = sc.ground[y * w + x];
-                let under = sc.water.as_ref().map_or([30, 40, 25, 255], |(ww, wh, a, _)| a[(y % wh) * ww + x % ww]);
-                let al = g[3] as f32 / 255.0;
-                let mut p = [0u8; 4];
-                for k in 0..3 {
-                    p[k] = (g[k] as f32 * al + under[k] as f32 * (1.0 - al)) as u8;
-                }
-                p[3] = 255;
-                img.put_pixel(x as u32, y as u32, image::Rgba(p));
-            }
-        }
+        let mut img = sc.flatten(1.0);
         for (ux, uy, f) in world.visible() {
             let Some(bytes) = f.img.as_bytes(0) else { continue };
             let (fw, fh) = (f.w as i32, f.h as i32);

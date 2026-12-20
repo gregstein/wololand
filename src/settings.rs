@@ -17,11 +17,13 @@ pub struct Settings {
     /// Optional custom AoE2 DE install folder.
     pub game_path: String,
     pub paused: bool,
+    /// Also set the map as the static Windows wallpaper, so startup shows it.
+    pub set_static_wallpaper: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { theme: Theme::Arabia, animate: true, fps: 15, seed: 1, game_path: String::new(), paused: false }
+        Settings { theme: Theme::Arabia, animate: true, fps: 15, seed: 1, game_path: String::new(), paused: false, set_static_wallpaper: true }
     }
 }
 
